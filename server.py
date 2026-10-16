@@ -1,12 +1,13 @@
-"""clean-audio-mcp — add a muted "English (Clean)" audio track to movies.
+"""clean-audio-mcp — make "English (Clean)" (profanity-muted) audio for movies.
 
 A FastMCP streamable-HTTP server with a single background worker. Tools queue
 jobs; the worker transcribes the chosen audio track with Whisper (speaches,
 OpenAI-compatible), matches profanity against tiered word lists, cross-checks
 the subtitle text, mutes just the dialogue during each hit (centre channel on
-surround mixes, centre-cancel on stereo), encodes the result as E-AC-3 and
-remuxes it into the file as an extra, non-default track. Plex picks it up as
-another audio stream after a partial library refresh.
+surround mixes, centre-cancel on stereo) and encodes the result as E-AC-3.
+By default it is written as an external "<name>.en.Clean.mka" (plus a redacted
+".en.Clean.srt") beside the video, which Jellyfin lists as an extra audio
+track; output="track" remuxes it into the file instead, for Plex.
 
 Auth (client -> this server): static bearer MCP_TOKEN. /healthz is open.
 """
@@ -233,8 +234,10 @@ def _enqueue(kind: str, path: str, params: dict) -> dict:
 mcp = FastMCP(
     "clean-audio",
     instructions=(
-        "Adds an 'English (Clean)' audio track (profanity muted, dialogue only) to movie/TV files "
-        "so Plex offers it as an alternate audio stream. Typical flow: clean_find -> clean_inspect -> "
+        "Makes 'English (Clean)' (profanity-muted) audio for movie/TV files. By default it writes "
+        "'<name>.en.Clean.mka' and a redacted '<name>.en.Clean.srt' beside the video, which Jellyfin "
+        "lists as an extra audio/subtitle track; the video file is never modified. output='track' instead "
+        "remuxes the clean track into the video file (for Plex). Typical flow: clean_find -> clean_inspect -> "
         "clean_start(dry_run=true) -> clean_report to review -> clean_start(dry_run=false) to write it. "
         "Transcripts are cached, so the second run skips Whisper. Jobs run one at a time; poll clean_status."
     ),
@@ -300,8 +303,9 @@ async def clean_find(query: str, limit: int = 15) -> Any:
 
 @mcp.tool()
 async def clean_inspect(path: str) -> Any:
-    """Streams in a file, which audio track would be cleaned and how, whether a
-    clean track already exists, and whether a transcript is cached."""
+    """Streams in a file, which audio track would be cleaned and how, whether
+    clean sidecars or an embedded clean track already exist, and whether a
+    transcript is cached."""
     def _inspect():
         src = pipeline.check_path(path)
         info = pipeline.ffprobe(src)
@@ -312,7 +316,9 @@ async def clean_inspect(path: str) -> Any:
             "duration_min": round(float(info["format"].get("duration") or 0) / 60, 1),
             "streams": streams,
             "has_clean_track": bool(pipeline.clean_tracks(info)),
-            "sidecar_subtitles": sorted(p.name for p in src.parent.glob("*.srt") if p.name.startswith(src.stem)),
+            "clean_sidecars": [p.name for p in pipeline.sidecar_paths(src) if p.exists()],
+            "sidecar_subtitles": sorted(p.name for p in src.parent.iterdir()
+                                        if p.suffix.lower() == ".srt" and p.name.startswith(src.stem)),
         }
         try:
             stream = pipeline.pick_audio(info, None)
@@ -346,6 +352,7 @@ async def clean_start(
     skip_times: Optional[list[float]] = None,
     extra_windows: Optional[list[list[float]]] = None,
     retranscribe: bool = False,
+    output: Optional[Literal["sidecar", "track"]] = None,
 ) -> Any:
     """Queue a clean-audio job for one file.
 
@@ -359,14 +366,19 @@ async def clean_start(
       dialogue), else "mute" (silence all channels).
     audio_stream: audio track number (0-based among audio tracks); default is
       the default/most-channel English track.
-    force: rebuild if the file already has a clean track.
+    force: rebuild if clean sidecars / a clean track already exist.
     subtitles: cross-check against English subtitles, re-run Whisper on cues
-      it missed, and (MKV) add a redacted "English (Clean)" subtitle track.
+      it missed, and write redacted "English (Clean)" subtitles alongside.
     pad_before / pad_after: seconds of padding around each word.
     skip_times: seconds; hits overlapping any of these are left unmuted
       (use for false positives from clean_report).
     extra_windows: [[start, end], ...] seconds to mute in addition.
     retranscribe: ignore the cached transcript.
+    output: "sidecar" (default) writes "<name>.en.Clean.mka" (~0.5 GB) and
+      "<name>.en.Clean.srt" next to the video without touching it; Jellyfin
+      shows them as extra "Clean" audio/subtitle tracks. "track" instead
+      remuxes the clean audio into the video file as an extra non-default
+      track (Plex), which rewrites the whole file.
     """
     params = {
         "dry_run": dry_run,
@@ -382,6 +394,7 @@ async def clean_start(
         "skip_times": skip_times or [],
         "extra_windows": extra_windows or [],
         "retranscribe": retranscribe,
+        "output": output or pipeline.DEFAULT_OUTPUT,
     }
     try:
         words.Matcher(params["tiers"], params["extra_words"], set(params["allow_words"]))
@@ -393,13 +406,24 @@ async def clean_start(
 
 @mcp.tool()
 async def clean_remove(path: str) -> Any:
-    """Queue removal of the 'English (Clean)' audio/subtitle tracks from a file,
-    restoring it to its original track set."""
+    """Undo a clean job. Given a video, delete its ".en.Clean.mka/.srt"
+    sidecars and remux out any embedded 'English (Clean)' track. Given a
+    sidecar path (e.g. an orphan from clean_list), delete that sidecar pair."""
+    check = pipeline.check_sidecar_path if Path(path).suffix.lower() in (".mka", ".srt") else pipeline.check_path
     try:
-        await asyncio.to_thread(pipeline.check_path, path)
+        await asyncio.to_thread(check, path)
     except pipeline.PipelineError as e:
         return {"error": str(e)}
     return _enqueue("remove", path, {})
+
+
+@mcp.tool()
+async def clean_list(orphans_only: bool = False, limit: int = 500) -> Any:
+    """Every clean sidecar on the share and the video it belongs to. Orphans
+    (video renamed or upgraded by Radarr/Sonarr) have video=null: re-run
+    clean_start on the new file (cached transcripts don't carry over) and
+    clean_remove the orphan."""
+    return await asyncio.to_thread(pipeline.list_sidecars, orphans_only, limit)
 
 
 @mcp.tool()

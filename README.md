@@ -1,11 +1,24 @@
 # clean-audio-mcp
 
-MCP server that adds an **"English (Clean)"** audio track to movie/TV files:
+MCP server that makes an **"English (Clean)"** audio track for movie/TV files:
 Whisper transcribes the dialogue, profanity is matched against tiered word
 lists, and only the dialogue is muted for each hit, so music and effects keep
-playing. The result is remuxed into the file as an extra non-default E-AC-3
-track (plus a redacted subtitle track for MKV), and Plex shows it as another
-audio stream.
+playing.
+
+By default the result is written **beside** the video as external files that
+Jellyfin lists as extra tracks; the video itself is never modified:
+
+```
+Die Hard (1988) [Bluray-2160p].mkv               # untouched
+Die Hard (1988) [Bluray-2160p].en.Clean.mka      # E-AC-3, ~0.5 GB, "English (Clean)"
+Die Hard (1988) [Bluray-2160p].en.Clean.srt      # redacted subtitles (if English subs exist)
+```
+
+Jellyfin parses `.en.Clean` as language English, title "Clean". Plex ignores
+`.mka` files (it has no external-audio support), but it will list the `.srt`
+as another English subtitle. `output="track"` instead remuxes the clean audio
+into the video file as an extra non-default track, which is the only way to
+get it into Plex.
 
 ## Pipeline
 
@@ -25,23 +38,30 @@ audio stream.
    - `midside` (stereo): swap in the side signal (L−R), which cancels centred
      dialogue while keeping wide music/effects.
    - `mute`: silence all channels.
-6. **Mux** — `mkvmerge` (MKV) or `ffmpeg` (MP4) to a hidden temp file beside
-   the source, verify stream count/duration/video codecs, then atomic rename.
-   A partial Plex refresh of that folder follows.
+6. **Write** — `sidecar` (default): `mkvmerge` wraps the audio (with the
+   source track's start offset baked in) to a hidden temp file, which is
+   verified (one audio stream, duration) and renamed into place; then
+   Jellyfin is told about the new files. `track`: `mkvmerge` (MKV) or `ffmpeg`
+   (MP4) remux to a temp file, verify stream count/duration/video codecs,
+   atomic rename over the source, partial Plex refresh.
 
-`clean_remove` drops the clean tracks again, so the operation is reversible.
+`clean_remove` deletes the sidecars / remuxes the track back out.
+
+Sidecars are named after the video, so when Radarr/Sonarr upgrades or renames
+a file the old sidecar is orphaned. `clean_list orphans_only=true` finds them.
 
 ## Tools
 
 | Tool | Purpose |
 |------|---------|
 | `clean_find` | Find files by title (Plex search, filesystem fallback) |
-| `clean_inspect` | Streams, chosen track/method, existing clean track, cached transcript |
+| `clean_inspect` | Streams, chosen track/method, existing sidecars/clean track, cached transcript |
 | `clean_start` | Queue a job (`dry_run` defaults to true) |
 | `clean_status` | Job progress and log |
 | `clean_report` | Hits with timestamps and context, windows, unresolved cues |
 | `clean_cancel` | Cancel a queued/running job |
-| `clean_remove` | Queue removal of the clean tracks |
+| `clean_remove` | Delete a video's sidecars (or a given orphan sidecar); remux out an embedded clean track |
+| `clean_list` | All clean sidecars and their videos; flags orphans |
 | `clean_wordlist` | Show tiers |
 
 ## Config (env)
@@ -52,8 +72,11 @@ audio stream.
 | `WHISPER_URL` | `http://speaches.riffado.svc.cluster.local:8000/v1` |
 | `WHISPER_MODEL` | `deepdml/faster-whisper-large-v3-turbo-ct2` |
 | `ALLOWED_ROOTS` | `/movies,/documentaries_movies,/tv,/documentaries_series` |
-| `PLEX_URL`, `PLEX_TOKEN` | optional; search + refresh |
+| `DEFAULT_OUTPUT` | `sidecar` (or `track`) |
+| `CLEAN_SIDECAR_TAG` | `Clean` (the title part of `.en.<tag>.mka`) |
+| `JELLYFIN_URL`, `JELLYFIN_API_KEY` | optional; notify Jellyfin of new sidecars |
+| `PLEX_URL`, `PLEX_TOKEN` | optional; search, and refresh in `track` mode |
 | `CLEAN_TRACK_TITLE` | `English (Clean)` |
 | `STATE_DIR`, `SCRATCH_DIR` | `/state`, `/scratch` |
 
-Mount media at the same paths Plex uses so refreshes line up.
+Mount media at the same paths Plex and Jellyfin use so refreshes line up.

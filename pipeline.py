@@ -28,6 +28,14 @@ CHUNK_OVERLAP = 5.0
 PLEX_URL = os.environ.get("PLEX_URL", "").rstrip("/")
 PLEX_TOKEN = os.environ.get("PLEX_TOKEN", "")
 TRACK_TITLE = os.environ.get("CLEAN_TRACK_TITLE", "English (Clean)")
+# "sidecar": write "<name>.en.Clean.mka" (+ ".srt") beside the original, which
+# Jellyfin lists as an extra audio track; the original is not touched.
+# "track": remux the clean track into the original file (Plex).
+DEFAULT_OUTPUT = os.environ.get("DEFAULT_OUTPUT", "sidecar")
+OUTPUTS = ("sidecar", "track")
+SIDECAR_TAG = os.environ.get("CLEAN_SIDECAR_TAG", "Clean")
+JELLYFIN_URL = os.environ.get("JELLYFIN_URL", "").rstrip("/")
+JELLYFIN_API_KEY = os.environ.get("JELLYFIN_API_KEY", "")
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/state"))
 SCRATCH_DIR = Path(os.environ.get("SCRATCH_DIR", "/scratch"))
 ALLOWED_ROOTS = tuple(
@@ -83,6 +91,7 @@ class Options:
     skip_times: list[float] = field(default_factory=list)
     extra_windows: list[list[float]] = field(default_factory=list)
     retranscribe: bool = False
+    output: str = DEFAULT_OUTPUT  # sidecar | track
 
 
 # ---------------------------------------------------------------------------
@@ -99,6 +108,34 @@ def check_path(path: str) -> Path:
     if p.suffix.lower() not in VIDEO_EXTS:
         raise PipelineError(f"unsupported container {p.suffix}; supported: {sorted(VIDEO_EXTS)}")
     return p
+
+
+def sidecar_paths(src: Path) -> tuple[Path, Path]:
+    """Jellyfin external-file naming: "<video stem>.en.Clean.mka" is parsed as
+    language "en", title "Clean"."""
+    base = f"{src.stem}.en.{SIDECAR_TAG}"
+    return src.with_name(base + ".mka"), src.with_name(base + ".srt")
+
+
+def is_sidecar(path: Path) -> bool:
+    return path.name.endswith(f".en.{SIDECAR_TAG}.mka") or path.name.endswith(f".en.{SIDECAR_TAG}.srt")
+
+
+def check_sidecar_path(path: str) -> Path:
+    real = os.path.realpath(path)
+    if not any(real.startswith(root + os.sep) for root in ALLOWED_ROOTS):
+        raise PipelineError(f"{path} is outside the allowed roots {list(ALLOWED_ROOTS)}")
+    p = Path(real)
+    if not (p.is_file() and is_sidecar(p)):
+        raise PipelineError(f"{path} is not a clean sidecar file")
+    return p
+
+
+def _cleanup_tmp(directory: Path, prefix: str) -> None:
+    # Names like "[UHD BluRay, 2160p]" are glob character classes, so match by prefix.
+    for p in directory.iterdir():
+        if p.name.startswith(prefix) and ".clean-audio.tmp" in p.name:
+            p.unlink(missing_ok=True)
 
 
 def ffprobe(path: Path) -> dict:
@@ -305,7 +342,8 @@ def write_srt(cues: list[dict], path: Path) -> None:
 def find_subtitles(job, src: Path, info: dict, work: Path) -> tuple[list[dict], str] | None:
     """English text subtitles: a sidecar .srt first, then an embedded track."""
     stem = src.stem
-    sidecars = sorted(p for p in src.parent.glob("*.srt") if p.name.startswith(stem))
+    sidecars = sorted(p for p in src.parent.iterdir()
+                      if p.suffix.lower() == ".srt" and p.name.startswith(stem) and not is_sidecar(p))
     def lang_rank(p: Path) -> int:
         parts = [x.lower() for x in p.name[len(stem):].split(".")]
         if "forced" in parts:
@@ -568,6 +606,87 @@ def verify_and_replace(job, src: Path, tmp: Path, before: dict, expect_delta: in
     return after
 
 
+def write_sidecars(job, src: Path, info: dict, stream: dict, clean_audio: Path, clean_srt: Path | None) -> list[str]:
+    """Write the clean audio (and redacted subtitles) beside the source. The
+    source audio's start offset is baked in so Jellyfin can pair it with the
+    video as-is."""
+    audio_dest, srt_dest = sidecar_paths(src)
+    _free_space_ok(src.parent, clean_audio.stat().st_size)
+    tmp = src.with_name(f".{src.stem}.clean-audio.tmp.mka")
+    tmp.unlink(missing_ok=True)
+    start = float(next((s.get("start_time") for s in info["streams"] if s["index"] == stream["index"]), 0) or 0)
+    cmd = ["mkvmerge", "--gui-mode", "-o", str(tmp), "--title", TRACK_TITLE,
+           "--language", "0:eng", "--track-name", f"0:{TRACK_TITLE}", "--default-track-flag", "0:no"]
+    if round(start * 1000):
+        cmd += ["--sync", f"0:{int(round(start * 1000))}"]
+    cmd.append(str(clean_audio))
+    job.stage("writing sidecar", progress=0)
+    job.run(cmd, ok_codes=(0, 1), gui_progress=True)
+
+    job.stage("verifying")
+    after = ffprobe(tmp)
+    problems = []
+    n_audio = len([s for s in after["streams"] if s.get("codec_type") == "audio"])
+    if n_audio != 1 or len(after["streams"]) != 1:
+        problems.append(f"{len(after['streams'])} streams, expected 1 audio")
+    d_before = float(info["format"].get("duration") or 0)
+    d_after = float(after["format"].get("duration") or 0)
+    if d_before and abs(d_after - d_before) > 2.0:
+        problems.append(f"duration {d_before:.1f}s -> {d_after:.1f}s")
+    if problems:
+        tmp.unlink(missing_ok=True)
+        raise PipelineError("sidecar verification failed: " + "; ".join(problems))
+    mode = src.stat().st_mode & 0o666
+    os.chmod(tmp, mode)
+    os.replace(tmp, audio_dest)
+    written = [str(audio_dest)]
+    if clean_srt:
+        tmp_srt = src.with_name(f".{src.stem}.clean-audio.tmp.srt")
+        shutil.copyfile(clean_srt, tmp_srt)
+        os.chmod(tmp_srt, mode)
+        os.replace(tmp_srt, srt_dest)
+        written.append(str(srt_dest))
+    elif srt_dest.exists():
+        # Rebuilt without subtitles: don't leave a stale redacted copy behind.
+        srt_dest.unlink()
+    job.log("wrote " + ", ".join(Path(w).name for w in written))
+    return written
+
+
+def delete_sidecars(job, paths: list[Path]) -> list[str]:
+    """Delete clean sidecars; the .mka only if its sole track is ours."""
+    deleted = []
+    for p in paths:
+        if not p.exists():
+            continue
+        if not is_sidecar(p):
+            raise PipelineError(f"{p.name} is not a clean sidecar; not deleting it")
+        if p.suffix == ".mka":
+            audio = audio_streams(ffprobe(p))
+            if len(audio) != 1 or audio[0]["title"] != TRACK_TITLE:
+                raise PipelineError(f"{p.name} does not look like a clean-audio sidecar; not deleting it")
+        p.unlink()
+        deleted.append(str(p))
+        job.log(f"deleted {p.name}")
+    return deleted
+
+
+def jellyfin_refresh(job, paths: list[str]) -> str:
+    """Tell Jellyfin the folder changed so it picks up the external tracks.
+    Needs Jellyfin to see the media at the same paths as this pod."""
+    if not (JELLYFIN_URL and JELLYFIN_API_KEY):
+        return "jellyfin not configured"
+    try:
+        r = httpx.post(f"{JELLYFIN_URL}/Library/Media/Updated", timeout=30,
+                       headers={"Authorization": f'MediaBrowser Token="{JELLYFIN_API_KEY}"'},
+                       json={"Updates": [{"Path": p, "UpdateType": "Modified"} for p in paths]})
+        r.raise_for_status()
+        return f"reported {len(paths)} path(s) to Jellyfin"
+    except Exception as e:  # noqa: BLE001 - a failed refresh must not fail the job
+        job.log(f"jellyfin refresh failed: {e}")
+        return f"jellyfin refresh failed: {e}"
+
+
 # ---------------------------------------------------------------------------
 # Plex
 # ---------------------------------------------------------------------------
@@ -607,9 +726,14 @@ def run_clean(job, path: str, opts: Options) -> dict:
         duration = float(info["format"].get("duration") or 0)
         if duration <= 0:
             raise PipelineError("could not read duration")
+        if opts.output not in OUTPUTS:
+            raise PipelineError(f"output must be one of {list(OUTPUTS)}")
         existing = clean_tracks(info)
-        if existing and not opts.force and not opts.dry_run:
+        audio_dest, _ = sidecar_paths(src)
+        if opts.output == "track" and existing and not opts.force and not opts.dry_run:
             raise PipelineError(f"already has a '{TRACK_TITLE}' track; pass force=true to rebuild it")
+        if opts.output == "sidecar" and audio_dest.exists() and not opts.force and not opts.dry_run:
+            raise PipelineError(f"{audio_dest.name} already exists; pass force=true to rebuild it")
         stream = pick_audio(info, opts.audio_stream)
         layout = resolve_layout(stream)
         method = choose_method(opts.method, layout)
@@ -629,7 +753,7 @@ def run_clean(job, path: str, opts: Options) -> dict:
                 rescued, unresolved = subtitle_rescue(job, matcher, cues, hits, flac, work)
                 hits = sorted(hits + rescued, key=lambda h: h["start"])
                 job.log(f"subtitles ({subs_source}): +{len(rescued)} rescued, {len(unresolved)} unresolved")
-                if src.suffix.lower() == ".mkv":
+                if src.suffix.lower() == ".mkv" or opts.output == "sidecar":
                     clean_srt = work / "clean.srt"
                     write_srt([{**c, "text": words.redact_text(matcher, c["text"])} for c in cues], clean_srt)
 
@@ -658,6 +782,8 @@ def run_clean(job, path: str, opts: Options) -> dict:
             "subtitles": subs_source,
             "unresolved_subtitle_cues": unresolved,
             "dry_run": opts.dry_run,
+            "output": opts.output,
+            "output_path": str(audio_dest) if opts.output == "sidecar" else str(src),
         }
         job.save_report(report)
         if opts.dry_run:
@@ -670,30 +796,76 @@ def run_clean(job, path: str, opts: Options) -> dict:
         job.check()
         clean_audio = render(job, src, stream, layout, method, windows, duration, work)
         job.check()
-        tmp = mux(job, src, info, stream, clean_audio, clean_srt, drop_existing=bool(existing))
-        delta = 1 + (1 if clean_srt else 0) - len(existing)
-        verify_and_replace(job, src, tmp, info, delta)
-        report["plex"] = plex_refresh(job, src)
+        if opts.output == "sidecar":
+            report["written"] = write_sidecars(job, src, info, stream, clean_audio, clean_srt)
+            report["refresh"] = jellyfin_refresh(job, report["written"])
+        else:
+            tmp = mux(job, src, info, stream, clean_audio, clean_srt, drop_existing=bool(existing))
+            delta = 1 + (1 if clean_srt else 0) - len(existing)
+            verify_and_replace(job, src, tmp, info, delta)
+            report["written"] = [str(src)]
+            report["refresh"] = plex_refresh(job, src)
         report["applied"] = True
         job.save_report(report)
-        return {"summary": _summary(report), "applied": True, "plex": report["plex"]}
+        return {"summary": _summary(report), "applied": True, "written": report["written"],
+                "refresh": report["refresh"]}
     finally:
         shutil.rmtree(work, ignore_errors=True)
-        # A successful run has already renamed the temp file over the source.
-        for leftover in src.parent.glob(f".{src.stem}.clean-audio.tmp*"):
-            leftover.unlink(missing_ok=True)
+        # A successful run has already renamed its temp file into place.
+        _cleanup_tmp(src.parent, f".{src.stem}")
 
 
 def run_remove(job, path: str) -> dict:
+    """Given a sidecar, delete it (and its partner). Given a video, delete its
+    sidecars and remux out any embedded clean tracks."""
+    if Path(path).suffix.lower() in (".mka", ".srt"):
+        side = check_sidecar_path(path)
+        stem = side.name[: -len(f".en.{SIDECAR_TAG}{side.suffix}")]
+        pair = [side.with_name(f"{stem}.en.{SIDECAR_TAG}{ext}") for ext in (".mka", ".srt")]
+        deleted = delete_sidecars(job, pair)
+        return {"deleted": deleted, "refresh": jellyfin_refresh(job, deleted)}
     src = check_path(path)
+    out: dict = {"deleted": delete_sidecars(job, list(sidecar_paths(src)))}
+    if out["deleted"]:
+        out["refresh"] = jellyfin_refresh(job, out["deleted"])
     info = ffprobe(src)
     existing = clean_tracks(info)
-    if not existing:
-        return {"removed": 0, "message": f"no '{TRACK_TITLE}' tracks"}
-    stream = pick_audio(info, None)
-    tmp = mux(job, src, info, stream, None, None, drop_existing=True)
-    verify_and_replace(job, src, tmp, info, -len(existing))
-    return {"removed": len(existing), "plex": plex_refresh(job, src)}
+    if existing:
+        stream = pick_audio(info, None)
+        tmp = mux(job, src, info, stream, None, None, drop_existing=True)
+        verify_and_replace(job, src, tmp, info, -len(existing))
+        out["removed_tracks"] = len(existing)
+        out["plex"] = plex_refresh(job, src)
+    if not out["deleted"] and not existing:
+        out["message"] = f"no clean sidecars and no '{TRACK_TITLE}' tracks"
+    return out
+
+
+def list_sidecars(orphans_only: bool = False, limit: int = 500) -> list[dict]:
+    """Clean sidecars on the share, flagging ones whose video is gone (e.g.
+    Radarr upgraded or renamed the movie)."""
+    suffix = f".en.{SIDECAR_TAG}.mka"
+    out = []
+    for root in ALLOWED_ROOTS:
+        if not os.path.isdir(root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            names = set(filenames)
+            for name in filenames:
+                if not name.endswith(suffix):
+                    continue
+                stem = name[: -len(suffix)]
+                video = next((stem + ext for ext in (".mkv", ".mp4", ".m4v") if stem + ext in names), None)
+                if orphans_only and video:
+                    continue
+                out.append({"sidecar": os.path.join(dirpath, name),
+                            "video": os.path.join(dirpath, video) if video else None,
+                            "orphaned": video is None,
+                            "subtitles": f"{stem}.en.{SIDECAR_TAG}.srt" in names})
+                if len(out) >= limit:
+                    return out
+    return out
 
 
 def _summary(report: dict) -> str:
