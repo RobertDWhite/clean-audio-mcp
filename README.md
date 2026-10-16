@@ -76,6 +76,7 @@ a file the old sidecar is orphaned. `clean_list orphans_only=true` finds them.
 | `CLEAN_SIDECAR_TAG` | `Clean` (the title part of `.en.<tag>.mka`) |
 | `JELLYFIN_URL`, `JELLYFIN_API_KEY` | optional; notify Jellyfin of new sidecars |
 | `PLEX_URL`, `PLEX_TOKEN` | optional; search, and refresh in `track` mode |
+| `NOTIFY_WEBHOOK_URL` | optional; Matrix hookshot generic webhook, posted when a job finishes (done, dry run, failed, removed) |
 | `CLEAN_TRACK_TITLE` | `English (Clean)` |
 | `STATE_DIR`, `SCRATCH_DIR` | `/state`, `/scratch` |
 

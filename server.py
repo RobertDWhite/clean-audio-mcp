@@ -14,6 +14,7 @@ Auth (client -> this server): static bearer MCP_TOKEN. /healthz is open.
 
 import asyncio
 import json
+import logging
 import os
 import queue
 import re
@@ -37,6 +38,10 @@ import pipeline
 import words
 
 MCP_TOKEN = os.environ.get("MCP_TOKEN", "")
+# Optional Matrix hookshot generic webhook; finished jobs are posted there.
+NOTIFY_WEBHOOK_URL = os.environ.get("NOTIFY_WEBHOOK_URL", "")
+# httpx logs every request URL at INFO; the webhook URL is a credential.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 PORT = int(os.environ.get("PORT", "8080"))
 JOBS_DIR = pipeline.STATE_DIR / "jobs"
 REPORTS_DIR = pipeline.STATE_DIR / "reports"
@@ -212,6 +217,58 @@ def _worker() -> None:
         finally:
             job.finished = time.time()
             job.save()
+            _notify(job)
+
+
+def _title(path: str) -> str:
+    """Movie folder name ("Die Hard (1988)"), or the file name for episodes."""
+    p = Path(path)
+    if is_sidecar := pipeline.is_sidecar(p):
+        p = p.with_name(p.name.split(f".en.{pipeline.SIDECAR_TAG}.")[0])
+    movie_roots = ("/movies", "/documentaries_movies")
+    if any(str(p).startswith(r + "/") for r in movie_roots) and p.parent.name not in ("", *movie_roots):
+        return p.parent.name + (" (orphan sidecar)" if is_sidecar else "")
+    return p.stem if p.suffix else p.name
+
+
+def _notify(job: Job) -> None:
+    """Post a finished job to the Matrix room behind NOTIFY_WEBHOOK_URL."""
+    if not NOTIFY_WEBHOOK_URL:
+        return
+    result = job.result if isinstance(job.result, dict) else {}
+    params = job.params or {}
+    if job.status == "failed":
+        label, detail = "❌ Failed", job.error or ""
+    elif job.status == "cancelled":
+        label, detail = "⏹️ Cancelled", ""
+    elif job.kind == "remove":
+        n = len(result.get("deleted") or []) + (result.get("removed_tracks") or 0)
+        label, detail = "🗑️ Removed", result.get("message") or f"{n} clean file(s)/track(s) removed"
+    elif params.get("dry_run"):
+        label, detail = "🔎 Dry run ready for review", result.get("summary", "")
+    elif result.get("applied"):
+        where = "sidecar" if params.get("output") == "sidecar" else "track in file"
+        label, detail = f"✅ Clean audio written ({where})", result.get("summary", "")
+    else:
+        label, detail = "✅ Nothing to mute", result.get("summary", "")
+    elapsed = ""
+    if job.started and job.finished:
+        mins, secs = divmod(int(job.finished - job.started), 60)
+        elapsed = f"{mins}m{secs:02d}s"
+    meta = " · ".join(x for x in (
+        params.get("method") if job.kind == "clean" and params.get("method") != "auto" else "",
+        "+".join(params.get("tiers") or []) if job.kind == "clean" else "",
+        elapsed, f"job {job.id}") if x)
+    title = _title(job.path)
+    esc = lambda t: (str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+    plain = "\n".join(x for x in (f"🔇 Clean audio · {label}", title, detail, meta) if x)
+    html = "<br>".join(x for x in (
+        f"<b>🔇 Clean audio</b> · {esc(label)}", esc(title),
+        f"<i>{esc(detail)}</i>" if detail else "", f"<small>{esc(meta)}</small>") if x)
+    try:
+        httpx.post(NOTIFY_WEBHOOK_URL, json={"text": plain, "html": html}, timeout=10).raise_for_status()
+    except Exception as e:  # noqa: BLE001 - notification is best-effort
+        print(f"[{job.id}] webhook notify failed: {e}", flush=True)
 
 
 def _enqueue(kind: str, path: str, params: dict) -> dict:
