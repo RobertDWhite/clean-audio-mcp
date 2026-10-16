@@ -12,12 +12,17 @@ Jellyfin lists as extra tracks; the video itself is never modified:
 Die Hard (1988) [Bluray-2160p].mkv               # untouched
 Die Hard (1988) [Bluray-2160p].en.Clean.mka      # E-AC-3, ~0.5 GB, "English (Clean)"
 Die Hard (1988) [Bluray-2160p].en.Clean.srt      # redacted subtitles (if English subs exist)
+Die Hard (1988) [Bluray-2160p].en.Clean-Light.mka  # f-words and sh-words only, "English (Clean - Light)"
+Die Hard (1988) [Bluray-2160p].en.Clean-Light.srt
 ```
 
-Jellyfin parses `.en.Clean` as language English, title "Clean". Extra
-versions sit alongside with `variant`: `tiers=["fword","shit"], variant="Light"`
-writes `.en.Clean-Light.mka` titled "English (Clean - Light)". Transcripts are
-cached per file, so each extra variant only re-renders the audio. Plex ignores
+Jellyfin parses `.en.Clean` as language English, title "Clean". Every sidecar
+run writes both versions by default: the full one and **Light**
+(`CLEAN_EXTRA_VARIANTS`, default `Light=fword+shit`). They share one
+transcript, so Light costs one extra render. Versions already on disk are
+skipped unless `force`; `extra_variants=false` writes only the main one. Other
+one-off versions can be added with `variant`, e.g. `tiers=["strong"],
+variant="Strong"` writes `.en.Clean-Strong.mka`. Plex ignores
 `.mka` files (it has no external-audio support), but it will list the `.srt`
 as another English subtitle. `output="track"` instead remuxes the clean audio
 into the video file as an extra non-default track, which is the only way to
@@ -78,6 +83,7 @@ a file the old sidecar is orphaned. `clean_list orphans_only=true` finds them.
 | `ALLOWED_ROOTS` | `/movies,/documentaries_movies,/tv,/documentaries_series` |
 | `DEFAULT_OUTPUT` | `sidecar` (or `track`) |
 | `CLEAN_SIDECAR_TAG` | `Clean` (the title part of `.en.<tag>.mka`) |
+| `CLEAN_EXTRA_VARIANTS` | `Light=fword+shit` (extra versions per sidecar run, `Name=tier+tier;...`; empty to disable) |
 | `JELLYFIN_URL`, `JELLYFIN_API_KEY` | optional; notify Jellyfin of new sidecars |
 | `PLEX_URL`, `PLEX_TOKEN` | optional; search, and refresh in `track` mode |
 | `NOTIFY_WEBHOOK_URL` | optional; Matrix hookshot generic webhook, posted when a job finishes (done, dry run, failed, removed) |

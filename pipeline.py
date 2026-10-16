@@ -13,7 +13,7 @@ import re
 import shutil
 import subprocess
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import httpx
@@ -34,6 +34,12 @@ TRACK_TITLE = os.environ.get("CLEAN_TRACK_TITLE", "English (Clean)")
 DEFAULT_OUTPUT = os.environ.get("DEFAULT_OUTPUT", "sidecar")
 OUTPUTS = ("sidecar", "track")
 SIDECAR_TAG = os.environ.get("CLEAN_SIDECAR_TAG", "Clean")
+# Extra sidecar versions written next to the default one: "Name=tier+tier;...".
+EXTRA_VARIANTS = {
+    name.strip(): [t.strip() for t in tiers.split("+") if t.strip()]
+    for name, _, tiers in (v.partition("=") for v in os.environ.get("CLEAN_EXTRA_VARIANTS", "Light=fword+shit").split(";"))
+    if name.strip()
+}
 JELLYFIN_URL = os.environ.get("JELLYFIN_URL", "").rstrip("/")
 JELLYFIN_API_KEY = os.environ.get("JELLYFIN_API_KEY", "")
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/state"))
@@ -93,6 +99,7 @@ class Options:
     retranscribe: bool = False
     output: str = DEFAULT_OUTPUT  # sidecar | track
     variant: str | None = None  # sidecar label, e.g. "Light" -> ".en.Clean-Light.mka"
+    extra_variants: bool = True  # also write EXTRA_VARIANTS (default sidecar only)
 
 
 # ---------------------------------------------------------------------------
@@ -777,8 +784,28 @@ def run_clean(job, path: str, opts: Options) -> dict:
         audio_dest, _ = sidecar_paths(src, opts.variant)
         if opts.output == "track" and existing and not opts.force and not opts.dry_run:
             raise PipelineError(f"already has a '{TRACK_TITLE}' track; pass force=true to rebuild it")
-        if opts.output == "sidecar" and audio_dest.exists() and not opts.force and not opts.dry_run:
-            raise PipelineError(f"{audio_dest.name} already exists; pass force=true to rebuild it")
+
+        # The requested version plus, for a plain sidecar run, the extra ones
+        # (e.g. Light = f-words and sh-words only). Ones already on disk are
+        # skipped unless force.
+        extras = {}
+        if opts.output == "sidecar" and not opts.variant and opts.extra_variants:
+            for name, tiers in EXTRA_VARIANTS.items():
+                if VARIANT_RE.match(name) and tiers:
+                    extras[name] = words.Matcher(tiers, [], set(opts.allow_words))
+        todo = {}
+        if opts.output == "sidecar" and not opts.force and not opts.dry_run:
+            for name in [opts.variant, *extras]:
+                dest, _ = sidecar_paths(src, name)
+                if dest.exists():
+                    job.log(f"{dest.name} already exists; skipping it (force=true rebuilds)")
+                else:
+                    todo[name] = True
+            if not todo:
+                raise PipelineError(f"{audio_dest.name} already exists; pass force=true to rebuild it")
+        else:
+            todo = dict.fromkeys([opts.variant, *extras], True)
+
         stream = pick_audio(info, opts.audio_stream)
         layout = resolve_layout(stream)
         method = choose_method(opts.method, layout)
@@ -789,7 +816,7 @@ def run_clean(job, path: str, opts: Options) -> dict:
         hits = find_hits(matcher, word_list)
         job.log(f"whisper: {len(word_list)} words, {len(hits)} matches")
 
-        subs_source, unresolved, clean_srt = None, [], None
+        subs_source, unresolved, cues, rescued = None, [], None, []
         if opts.subtitles:
             job.stage("checking subtitles")
             found = find_subtitles(job, src, info, work)
@@ -799,20 +826,10 @@ def run_clean(job, path: str, opts: Options) -> dict:
                     job, matcher, cues, hits, lambda: extract_speech(job, src, stream, layout, work), work)
                 hits = sorted(hits + rescued, key=lambda h: h["start"])
                 job.log(f"subtitles ({subs_source}): +{len(rescued)} rescued, {len(unresolved)} unresolved")
-                if src.suffix.lower() == ".mkv" or opts.output == "sidecar":
-                    clean_srt = work / "clean.srt"
-                    write_srt([{**c, "text": words.redact_text(matcher, c["text"])} for c in cues], clean_srt)
+        want_srt = cues is not None and (src.suffix.lower() == ".mkv" or opts.output == "sidecar")
 
-        windows = build_windows(hits, opts, duration)
-        by_tier: dict[str, int] = {}
-        by_word: dict[str, int] = {}
-        for h in hits:
-            if h.get("skipped"):
-                continue
-            by_tier[h["tier"]] = by_tier.get(h["tier"], 0) + 1
-            key = words.normalize(h["word"])
-            by_word[key] = by_word.get(key, 0) + 1
-        report = {
+        report = _version_report(hits, build_windows(hits, opts, duration))
+        report.update({
             "path": str(src),
             "audio_stream": stream,
             "layout": layout,
@@ -821,45 +838,76 @@ def run_clean(job, path: str, opts: Options) -> dict:
             "duration": duration,
             "words_transcribed": len(word_list),
             "hits": hits,
-            "by_tier": by_tier,
-            "by_word": dict(sorted(by_word.items(), key=lambda kv: -kv[1])),
-            "windows": windows,
-            "muted_seconds": round(sum(b - a for a, b in windows), 2),
             "subtitles": subs_source,
             "unresolved_subtitle_cues": unresolved,
             "dry_run": opts.dry_run,
             "output": opts.output,
             "variant": opts.variant,
             "output_path": str(audio_dest) if opts.output == "sidecar" else str(src),
-        }
+        })
+        versions = {opts.variant: (matcher, hits, report["windows"])}
+        report["variants"] = []
+        for name, vm in extras.items():
+            # Same transcript and rescued words, re-matched against the narrower list.
+            vhits = find_hits(vm, word_list) + [dict(h) for h in rescued if vm.tier_of(h["word"])]
+            vhits.sort(key=lambda h: h["start"])
+            vwin = build_windows(vhits, replace(opts, extra_windows=[]), duration)
+            versions[name] = (vm, vhits, vwin)
+            report["variants"].append({"variant": name, "tiers": vm.tiers,
+                                       "output_path": str(sidecar_paths(src, name)[0]),
+                                       "exists": name not in todo, **_version_report(vhits, vwin)})
         job.save_report(report)
         if opts.dry_run:
             job.log("dry run: nothing written")
             return {"summary": _summary(report), "applied": False}
-        if not windows:
+        if not report["windows"]:
             job.log("no profanity found; file left untouched")
             return {"summary": _summary(report), "applied": False}
 
-        job.check()
-        clean_audio = render(job, src, stream, layout, method, windows, duration, work)
-        job.check()
-        if opts.output == "sidecar":
-            report["written"] = write_sidecars(job, src, info, stream, clean_audio, clean_srt, opts.variant)
-            report["refresh"] = jellyfin_refresh(job, report["written"])
-        else:
-            tmp = mux(job, src, info, stream, clean_audio, clean_srt, drop_existing=bool(existing))
-            delta = 1 + (1 if clean_srt else 0) - len(existing)
-            verify_and_replace(job, src, tmp, info, delta)
-            report["written"] = [str(src)]
-            report["refresh"] = plex_refresh(job, src)
+        written = []
+        for name in todo:
+            vm, _, windows = versions[name]
+            if not windows:
+                job.log(f"{track_title(name)}: nothing to mute; not written")
+                continue
+            clean_srt = None
+            if want_srt:
+                clean_srt = work / "clean.srt"
+                write_srt([{**c, "text": words.redact_text(vm, c["text"])} for c in cues], clean_srt)
+            job.check()
+            if len(todo) > 1:
+                job.log(f"rendering {track_title(name)}")
+            clean_audio = render(job, src, stream, layout, method, windows, duration, work)
+            job.check()
+            if opts.output == "sidecar":
+                written += write_sidecars(job, src, info, stream, clean_audio, clean_srt, name)
+            else:
+                tmp = mux(job, src, info, stream, clean_audio, clean_srt, drop_existing=bool(existing))
+                delta = 1 + (1 if clean_srt else 0) - len(existing)
+                verify_and_replace(job, src, tmp, info, delta)
+                written.append(str(src))
+        report["written"] = written
+        report["refresh"] = jellyfin_refresh(job, written) if opts.output == "sidecar" else plex_refresh(job, src)
         report["applied"] = True
         job.save_report(report)
-        return {"summary": _summary(report), "applied": True, "written": report["written"],
-                "refresh": report["refresh"]}
+        return {"summary": _summary(report), "applied": True, "written": written, "refresh": report["refresh"]}
     finally:
         shutil.rmtree(work, ignore_errors=True)
         # A successful run has already renamed its temp file into place.
         _cleanup_tmp(src.parent, f".{src.stem}")
+
+
+def _version_report(hits: list[dict], windows: list[list[float]]) -> dict:
+    by_tier: dict[str, int] = {}
+    by_word: dict[str, int] = {}
+    for h in hits:
+        if h.get("skipped"):
+            continue
+        by_tier[h["tier"]] = by_tier.get(h["tier"], 0) + 1
+        key = words.normalize(h["word"])
+        by_word[key] = by_word.get(key, 0) + 1
+    return {"by_tier": by_tier, "by_word": dict(sorted(by_word.items(), key=lambda kv: -kv[1])),
+            "windows": windows, "muted_seconds": round(sum(b - a for a, b in windows), 2)}
 
 
 def run_remove(job, path: str) -> dict:
@@ -957,6 +1005,9 @@ def _summary(report: dict) -> str:
     s = f"{n} word(s) muted in {len(report['windows'])} window(s), {report['muted_seconds']}s total"
     if top:
         s += f" — {top}"
+    for v in report.get("variants") or []:
+        s += (f"; {v['variant']}: {sum(v['by_tier'].values())} word(s), {v['muted_seconds']}s"
+              + (" (already exists)" if v.get("exists") else ""))
     if report["unresolved_subtitle_cues"]:
         s += f"; {len(report['unresolved_subtitle_cues'])} subtitle cue(s) need review"
     return s

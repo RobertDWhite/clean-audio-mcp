@@ -250,6 +250,10 @@ def _notify(job: Job) -> None:
         where = "sidecar" if params.get("output") == "sidecar" else "track in file"
         if params.get("variant"):
             where += f" '{pipeline.track_title(params['variant'])}'"
+        elif len(result.get("written") or []) > 1:
+            names = [pipeline.sidecar_split(Path(w)) for w in result["written"] if w.endswith(".mka")]
+            if len(names) > 1:
+                where = "sidecars: " + ", ".join(pipeline.track_title(n[1]) for n in names if n)
         label, detail = f"✅ Clean audio written ({where})", result.get("summary", "")
     else:
         label, detail = "✅ Nothing to mute", result.get("summary", "")
@@ -295,7 +299,9 @@ mcp = FastMCP(
     instructions=(
         "Makes 'English (Clean)' (profanity-muted) audio for movie/TV files. By default it writes "
         "'<name>.en.Clean.mka' and a redacted '<name>.en.Clean.srt' beside the video, which Jellyfin "
-        "lists as an extra audio/subtitle track; the video file is never modified. output='track' instead "
+        "lists as an extra audio/subtitle track; the video file is never modified. It also writes a 'Light' "
+        "version ('<name>.en.Clean-Light.mka': f-words and sh-words only) unless extra_variants=false. "
+        "output='track' instead "
         "remuxes the clean track into the video file (for Plex). Typical flow: clean_find -> clean_inspect -> "
         "clean_start(dry_run=true) -> clean_report to review -> clean_start(dry_run=false) to write it. "
         "Transcripts are cached, so the second run skips Whisper. Jobs run one at a time; poll clean_status."
@@ -413,6 +419,7 @@ async def clean_start(
     retranscribe: bool = False,
     output: Optional[Literal["sidecar", "track"]] = None,
     variant: Optional[str] = None,
+    extra_variants: bool = True,
 ) -> Any:
     """Queue a clean-audio job for one file.
 
@@ -442,9 +449,14 @@ async def clean_start(
       remuxes the clean audio into the video file as an extra non-default
       track (Plex), which rewrites the whole file.
     variant: sidecar label for an additional version alongside the default
-      one, e.g. variant="Light" with tiers=["fword","shit"] writes
-      "<name>.en.Clean-Light.mka" titled "English (Clean - Light)". Letters and
+      one, e.g. variant="Strong" with tiers=["strong"] writes
+      "<name>.en.Clean-Strong.mka" titled "English (Clean - Strong)". Letters and
       digits only; sidecar output only.
+    extra_variants (default true): a plain sidecar run (no variant) also writes
+      the lighter version(s) from CLEAN_EXTRA_VARIANTS, by default "Light"
+      (f-words and sh-words only) as "<name>.en.Clean-Light.mka". Same
+      transcript, one extra render. Versions already on disk are skipped
+      unless force. Set false to write only the main version.
     """
     params = {
         "dry_run": dry_run,
@@ -462,6 +474,7 @@ async def clean_start(
         "retranscribe": retranscribe,
         "output": output or pipeline.DEFAULT_OUTPUT,
         "variant": variant or None,
+        "extra_variants": extra_variants,
     }
     try:
         words.Matcher(params["tiers"], params["extra_words"], set(params["allow_words"]))
