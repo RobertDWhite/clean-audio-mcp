@@ -51,7 +51,7 @@ TIERS: dict[str, list[str]] = {
         r"douche\w*",
         r"tits|titties",
         r"sluts?|slutty",
-        r"wh?ores?",
+        r"whores?|whoring",
         r"skank\w*",
         r"bollocks",
     ],
@@ -67,6 +67,8 @@ TIERS: dict[str, list[str]] = {
 DEFAULT_TIERS = ["strong", "slurs", "mild"]
 
 _STRIP = re.compile(r"^[^\w*]+|[^\w*]+$")
+# Contractions that collapse into a listed word once the apostrophe goes.
+_CONTRACTIONS = {"he'll", "she'll", "we'll", "i'll", "it'll", "who'll"}
 _DAMN = re.compile(TIERS["mild"][0])
 
 
@@ -97,6 +99,9 @@ class Matcher:
     def tier_of(self, token: str) -> str | None:
         norm = normalize(token)
         if not norm or norm in self.allow:
+            return None
+        raw = _STRIP.sub("", token.strip().lower()).replace("’", "'")
+        if "'" in raw and raw in _CONTRACTIONS:
             return None
         for tier, rx in self._rx:
             if rx.fullmatch(norm):
