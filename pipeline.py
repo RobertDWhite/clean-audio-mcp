@@ -639,6 +639,7 @@ def write_sidecars(job, src: Path, info: dict, stream: dict, clean_audio: Path, 
     mode = src.stat().st_mode & 0o666
     os.chmod(tmp, mode)
     os.replace(tmp, audio_dest)
+    _register(str(audio_dest), str(src))
     written = [str(audio_dest)]
     if clean_srt:
         tmp_srt = src.with_name(f".{src.stem}.clean-audio.tmp.srt")
@@ -666,6 +667,8 @@ def delete_sidecars(job, paths: list[Path]) -> list[str]:
             if len(audio) != 1 or audio[0]["title"] != TRACK_TITLE:
                 raise PipelineError(f"{p.name} does not look like a clean-audio sidecar; not deleting it")
         p.unlink()
+        if p.suffix == ".mka":
+            _register(str(p), None)
         deleted.append(str(p))
         job.log(f"deleted {p.name}")
     return deleted
@@ -841,9 +844,45 @@ def run_remove(job, path: str) -> dict:
     return out
 
 
-def list_sidecars(orphans_only: bool = False, limit: int = 500) -> list[dict]:
-    """Clean sidecars on the share, flagging ones whose video is gone (e.g.
-    Radarr upgraded or renamed the movie)."""
+REGISTRY = STATE_DIR / "sidecars.json"
+
+
+def _registry() -> dict[str, str]:
+    try:
+        return json.loads(REGISTRY.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def _register(sidecar: str, video: str | None) -> None:
+    """Sidecar -> video map, so clean_list needn't walk the whole share."""
+    reg = _registry()
+    if video:
+        reg[sidecar] = video
+    else:
+        reg.pop(sidecar, None)
+    REGISTRY.parent.mkdir(parents=True, exist_ok=True)
+    tmp = REGISTRY.with_name(".sidecars.json")
+    tmp.write_text(json.dumps(reg, indent=0))
+    tmp.replace(REGISTRY)
+
+
+def list_sidecars(orphans_only: bool = False, scan: bool = False, limit: int = 500) -> list[dict]:
+    """Clean sidecars, flagging ones whose video is gone (e.g. Radarr upgraded
+    or renamed the movie). Reads the registry of sidecars this server wrote;
+    scan=True walks the share instead (slow over NFS)."""
+    if not scan:
+        out = []
+        for side, video in sorted(_registry().items()):
+            if not os.path.exists(side):
+                _register(side, None)
+                continue
+            exists = os.path.exists(video)
+            if orphans_only and exists:
+                continue
+            out.append({"sidecar": side, "video": video if exists else None, "orphaned": not exists,
+                        "subtitles": os.path.exists(side[:-4] + ".srt")})
+        return out[:limit]
     suffix = f".en.{SIDECAR_TAG}.mka"
     out = []
     for root in ALLOWED_ROOTS:

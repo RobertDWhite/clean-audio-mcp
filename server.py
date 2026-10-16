@@ -418,12 +418,13 @@ async def clean_remove(path: str) -> Any:
 
 
 @mcp.tool()
-async def clean_list(orphans_only: bool = False, limit: int = 500) -> Any:
-    """Every clean sidecar on the share and the video it belongs to. Orphans
-    (video renamed or upgraded by Radarr/Sonarr) have video=null: re-run
-    clean_start on the new file (cached transcripts don't carry over) and
-    clean_remove the orphan."""
-    return await asyncio.to_thread(pipeline.list_sidecars, orphans_only, limit)
+async def clean_list(orphans_only: bool = False, scan: bool = False, limit: int = 500) -> Any:
+    """Clean sidecars and the video each belongs to. Orphans (video renamed or
+    upgraded by Radarr/Sonarr) have video=null: re-run clean_start on the new
+    file (cached transcripts don't carry over) and clean_remove the orphan.
+    scan=true walks the whole media share instead of the server's own record
+    (finds sidecars made elsewhere; takes minutes over NFS)."""
+    return await asyncio.to_thread(pipeline.list_sidecars, orphans_only, scan, limit)
 
 
 @mcp.tool()
