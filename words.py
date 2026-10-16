@@ -8,21 +8,24 @@ Full-match keeps "ass" from catching "class" and "hell" from catching "hello".
 import re
 from dataclasses import dataclass
 
+_FWORD = [
+    r"\w*fuck\w*",
+    r"\w*fukk?(ed|er|ers|ing|in|s)?",
+    r"mofo",
+    # Whisper occasionally self-censors ("f***ing"); anything starred is
+    # treated as an f-word.
+    r"\w*\*+\w*",
+]
+_SHIT = [r"(?!shiitake)\w*shit\w*"]
+
 TIERS: dict[str, list[str]] = {
     # Network-TV "always bleeped" words.
-    "strong": [
-        r"\w*fuck\w*",
-        r"\w*fukk?(ed|er|ers|ing|in|s)?",
-        r"mofo",
-        r"(?!shiitake)\w*shit\w*",
+    "strong": _FWORD + _SHIT + [
         r"cunts?",
         r"twats?",
         r"goddam\w*",
         r"cocksuck\w*",
         r"puss(y|ies)",
-        # Whisper occasionally self-censors ("f***ing"); anything starred is
-        # treated as strong.
-        r"\w*\*+\w*",
     ],
     "slurs": [
         r"nigg(a|as|az|er|ers|ah)",
@@ -62,6 +65,9 @@ TIERS: dict[str, list[str]] = {
         r"christ|christs",
         r"jeez|geez|jeezy",
     ],
+    # Narrow subsets of "strong" for lighter edits, e.g. tiers=["fword", "shit"].
+    "fword": _FWORD,
+    "shit": _SHIT,
 }
 
 DEFAULT_TIERS = ["strong", "slurs", "mild"]

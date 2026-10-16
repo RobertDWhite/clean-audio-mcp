@@ -14,7 +14,10 @@ Die Hard (1988) [Bluray-2160p].en.Clean.mka      # E-AC-3, ~0.5 GB, "English (Cl
 Die Hard (1988) [Bluray-2160p].en.Clean.srt      # redacted subtitles (if English subs exist)
 ```
 
-Jellyfin parses `.en.Clean` as language English, title "Clean". Plex ignores
+Jellyfin parses `.en.Clean` as language English, title "Clean". Extra
+versions sit alongside with `variant`: `tiers=["fword","shit"], variant="Light"`
+writes `.en.Clean-Light.mka` titled "English (Clean - Light)". Transcripts are
+cached per file, so each extra variant only re-renders the audio. Plex ignores
 `.mka` files (it has no external-audio support), but it will list the `.srt`
 as another English subtitle. `output="track"` instead remuxes the clean audio
 into the video file as an extra non-default track, which is the only way to
@@ -28,7 +31,8 @@ get it into Plex.
    OpenAI-compatible Whisper endpoint (speaches) with word timestamps.
    Transcripts are cached in `/state/transcripts`, so re-runs are instant.
 3. **Match** — `words.py` tiers: `strong`, `slurs`, `mild` (default on) and
-   `religious` (opt-in), plus per-job `extra_words` / `allow_words`.
+   `religious` (opt-in), plus per-job `extra_words` / `allow_words`. `fword`
+   and `shit` are narrow subsets of `strong` for lighter edits.
 4. **Subtitle cross-check** — if an English sidecar or embedded text subtitle
    has more profanity in a cue than Whisper found nearby, that window is
    re-transcribed with the cue text as the prompt. Anything still missing is

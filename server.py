@@ -46,7 +46,7 @@ PORT = int(os.environ.get("PORT", "8080"))
 JOBS_DIR = pipeline.STATE_DIR / "jobs"
 REPORTS_DIR = pipeline.STATE_DIR / "reports"
 
-Tier = Literal["strong", "slurs", "mild", "religious"]
+Tier = Literal["strong", "slurs", "mild", "religious", "fword", "shit"]
 
 
 # ---------------------------------------------------------------------------
@@ -224,7 +224,7 @@ def _title(path: str) -> str:
     """Movie folder name ("Die Hard (1988)"), or the file name for episodes."""
     p = Path(path)
     if is_sidecar := pipeline.is_sidecar(p):
-        p = p.with_name(p.name.split(f".en.{pipeline.SIDECAR_TAG}.")[0])
+        p = p.with_name(pipeline.sidecar_split(p)[0])
     movie_roots = ("/movies", "/documentaries_movies")
     if any(str(p).startswith(r + "/") for r in movie_roots) and p.parent.name not in ("", *movie_roots):
         return p.parent.name + (" (orphan sidecar)" if is_sidecar else "")
@@ -248,6 +248,8 @@ def _notify(job: Job) -> None:
         label, detail = "🔎 Dry run ready for review", result.get("summary", "")
     elif result.get("applied"):
         where = "sidecar" if params.get("output") == "sidecar" else "track in file"
+        if params.get("variant"):
+            where += f" '{pipeline.track_title(params['variant'])}'"
         label, detail = f"✅ Clean audio written ({where})", result.get("summary", "")
     else:
         label, detail = "✅ Nothing to mute", result.get("summary", "")
@@ -373,7 +375,7 @@ async def clean_inspect(path: str) -> Any:
             "duration_min": round(float(info["format"].get("duration") or 0) / 60, 1),
             "streams": streams,
             "has_clean_track": bool(pipeline.clean_tracks(info)),
-            "clean_sidecars": [p.name for p in pipeline.sidecar_paths(src) if p.exists()],
+            "clean_sidecars": [p.name for p in pipeline.all_sidecars(src)],
             "sidecar_subtitles": sorted(p.name for p in src.parent.iterdir()
                                         if p.suffix.lower() == ".srt" and p.name.startswith(src.stem)),
         }
@@ -410,13 +412,16 @@ async def clean_start(
     extra_windows: Optional[list[list[float]]] = None,
     retranscribe: bool = False,
     output: Optional[Literal["sidecar", "track"]] = None,
+    variant: Optional[str] = None,
 ) -> Any:
     """Queue a clean-audio job for one file.
 
     dry_run (default true): transcribe and report hits only; nothing is written.
       Run again with dry_run=false to write the track (the transcript is cached).
     tiers: word lists to mute; default strong+slurs+mild. "religious" (god,
-      jesus, christ as exclamations) is opt-in. "god damn" is always muted with strong.
+      jesus, christ as exclamations) is opt-in. "god damn" is always muted with
+      strong. "fword" and "shit" are narrow subsets of strong for a lighter edit
+      (tiers=["fword", "shit"] mutes only f-words and sh-words).
     extra_words / allow_words: add or exempt words (plain words or regexes).
     method: auto picks "center" for surround (mute the centre channel only,
       music and effects keep playing), "midside" for stereo (cancel centred
@@ -436,6 +441,10 @@ async def clean_start(
       shows them as extra "Clean" audio/subtitle tracks. "track" instead
       remuxes the clean audio into the video file as an extra non-default
       track (Plex), which rewrites the whole file.
+    variant: sidecar label for an additional version alongside the default
+      one, e.g. variant="Light" with tiers=["fword","shit"] writes
+      "<name>.en.Clean-Light.mka" titled "English (Clean - Light)". Letters and
+      digits only; sidecar output only.
     """
     params = {
         "dry_run": dry_run,
@@ -452,6 +461,7 @@ async def clean_start(
         "extra_windows": extra_windows or [],
         "retranscribe": retranscribe,
         "output": output or pipeline.DEFAULT_OUTPUT,
+        "variant": variant or None,
     }
     try:
         words.Matcher(params["tiers"], params["extra_words"], set(params["allow_words"]))
@@ -463,9 +473,10 @@ async def clean_start(
 
 @mcp.tool()
 async def clean_remove(path: str) -> Any:
-    """Undo a clean job. Given a video, delete its ".en.Clean.mka/.srt"
-    sidecars and remux out any embedded 'English (Clean)' track. Given a
-    sidecar path (e.g. an orphan from clean_list), delete that sidecar pair."""
+    """Undo a clean job. Given a video, delete all its ".en.Clean*.mka/.srt"
+    sidecars (every variant) and remux out any embedded 'English (Clean)'
+    track. Given a sidecar path (one variant, or an orphan from clean_list),
+    delete just that sidecar pair."""
     check = pipeline.check_sidecar_path if Path(path).suffix.lower() in (".mka", ".srt") else pipeline.check_path
     try:
         await asyncio.to_thread(check, path)

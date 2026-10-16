@@ -92,6 +92,7 @@ class Options:
     extra_windows: list[list[float]] = field(default_factory=list)
     retranscribe: bool = False
     output: str = DEFAULT_OUTPUT  # sidecar | track
+    variant: str | None = None  # sidecar label, e.g. "Light" -> ".en.Clean-Light.mka"
 
 
 # ---------------------------------------------------------------------------
@@ -110,15 +111,42 @@ def check_path(path: str) -> Path:
     return p
 
 
-def sidecar_paths(src: Path) -> tuple[Path, Path]:
+VARIANT_RE = re.compile(r"^[A-Za-z0-9]{1,20}$")
+_SIDECAR_RE = re.compile(rf"^(?P<stem>.+)\.en\.{re.escape(SIDECAR_TAG)}(?:-(?P<variant>[A-Za-z0-9]+))?\.(?:mka|srt)$")
+
+
+def track_title(variant: str | None = None) -> str:
+    """"English (Clean)", or "English (Clean - Light)" for a variant."""
+    if not variant:
+        return TRACK_TITLE
+    return TRACK_TITLE[:-1] + f" - {variant})" if TRACK_TITLE.endswith(")") else f"{TRACK_TITLE} - {variant}"
+
+
+def is_clean_title(title: str | None) -> bool:
+    return bool(title) and (title == TRACK_TITLE or title.startswith(track_title("x")[: -len("x)")]))
+
+
+def sidecar_paths(src: Path, variant: str | None = None) -> tuple[Path, Path]:
     """Jellyfin external-file naming: "<video stem>.en.Clean.mka" is parsed as
-    language "en", title "Clean"."""
-    base = f"{src.stem}.en.{SIDECAR_TAG}"
+    language "en", title "Clean"; a variant becomes ".en.Clean-Light.mka"."""
+    tag = f"{SIDECAR_TAG}-{variant}" if variant else SIDECAR_TAG
+    base = f"{src.stem}.en.{tag}"
     return src.with_name(base + ".mka"), src.with_name(base + ".srt")
 
 
+def sidecar_split(path: Path) -> tuple[str, str | None] | None:
+    """(video stem, variant) for a sidecar file name, else None."""
+    m = _SIDECAR_RE.match(path.name)
+    return (m.group("stem"), m.group("variant")) if m else None
+
+
 def is_sidecar(path: Path) -> bool:
-    return path.name.endswith(f".en.{SIDECAR_TAG}.mka") or path.name.endswith(f".en.{SIDECAR_TAG}.srt")
+    return sidecar_split(path) is not None
+
+
+def all_sidecars(src: Path) -> list[Path]:
+    """Every clean sidecar (all variants) belonging to this video."""
+    return sorted(p for p in src.parent.iterdir() if (sidecar_split(p) or ("",))[0] == src.stem)
 
 
 def check_sidecar_path(path: str) -> Path:
@@ -241,10 +269,12 @@ def _whisper(client: httpx.Client, audio: Path, prompt: str | None = None) -> di
     raise AssertionError("unreachable")
 
 
-def transcribe(job, src: Path, stream: dict, layout: str | None, duration: float, work: Path, force: bool) -> tuple[list[dict], Path]:
-    """Word list [{start, end, word, probability}] for the chosen audio stream,
-    plus the 16 kHz FLAC used (kept for subtitle rescue passes)."""
+def extract_speech(job, src: Path, stream: dict, layout: str | None, work: Path) -> Path:
+    """16 kHz mono FLAC of the dialogue, for Whisper. Reads the whole source
+    track, so it is only done when a transcript or rescue pass needs it."""
     flac = work / "speech.flac"
+    if flac.exists():
+        return flac
     # Dialogue sits in the centre channel on surround mixes; transcribing it
     # alone keeps music and effects from drowning words.
     if layout and "FC" in LAYOUTS[layout] and len(LAYOUTS[layout]) > 2:
@@ -256,11 +286,16 @@ def transcribe(job, src: Path, stream: dict, layout: str | None, duration: float
     job.stage("extracting speech audio")
     job.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(src), "-map", f"0:{stream['index']}",
              "-af", f"asetpts=PTS-STARTPTS,{af}", "-ac", "1", "-ar", "16000", "-c:a", "flac", str(flac)])
+    return flac
 
+
+def transcribe(job, src: Path, stream: dict, layout: str | None, duration: float, work: Path, force: bool) -> list[dict]:
+    """Word list [{start, end, word, probability}] for the chosen audio stream."""
     cache = STATE_DIR / "transcripts" / f"{_cache_key(src, stream, duration)}.json"
     if cache.exists() and not force:
         job.log(f"using cached transcript {cache.name}")
-        return json.loads(cache.read_text())["words"], flac
+        return json.loads(cache.read_text())["words"]
+    flac = extract_speech(job, src, stream, layout, work)
 
     n_chunks = max(1, math.ceil(duration / CHUNK_SECONDS))
     all_words: list[dict] = []
@@ -286,7 +321,7 @@ def transcribe(job, src: Path, stream: dict, layout: str | None, duration: float
     cache.parent.mkdir(parents=True, exist_ok=True)
     cache.write_text(json.dumps({"path": str(src), "stream": stream["type_index"], "model": WHISPER_MODEL,
                                  "created": time.time(), "words": all_words}))
-    return all_words, flac
+    return all_words
 
 
 def context(word_list: list[dict], i: int, span: int = 6) -> str:
@@ -364,7 +399,7 @@ def find_subtitles(job, src: Path, info: dict, work: Path) -> tuple[list[dict], 
     return None
 
 
-def subtitle_rescue(job, matcher, cues, hits, flac: Path, work: Path) -> tuple[list[dict], list[dict]]:
+def subtitle_rescue(job, matcher, cues, hits, get_flac, work: Path) -> tuple[list[dict], list[dict]]:
     """For cues whose text has more profanity than whisper found nearby, re-run
     whisper on just that window with the cue text as the prompt."""
     rescued, unresolved = [], []
@@ -379,6 +414,7 @@ def subtitle_rescue(job, matcher, cues, hits, flac: Path, work: Path) -> tuple[l
     if not suspicious:
         return rescued, unresolved
     job.log(f"{len(suspicious)} subtitle cue(s) have profanity whisper missed; rescuing")
+    flac = get_flac()
     with httpx.Client(timeout=120) as client:
         for n, (cue, found, have) in enumerate(suspicious):
             job.check()
@@ -606,17 +642,19 @@ def verify_and_replace(job, src: Path, tmp: Path, before: dict, expect_delta: in
     return after
 
 
-def write_sidecars(job, src: Path, info: dict, stream: dict, clean_audio: Path, clean_srt: Path | None) -> list[str]:
+def write_sidecars(job, src: Path, info: dict, stream: dict, clean_audio: Path, clean_srt: Path | None,
+                   variant: str | None = None) -> list[str]:
     """Write the clean audio (and redacted subtitles) beside the source. The
     source audio's start offset is baked in so Jellyfin can pair it with the
     video as-is."""
-    audio_dest, srt_dest = sidecar_paths(src)
+    audio_dest, srt_dest = sidecar_paths(src, variant)
+    title = track_title(variant)
     _free_space_ok(src.parent, clean_audio.stat().st_size)
     tmp = src.with_name(f".{src.stem}.clean-audio.tmp.mka")
     tmp.unlink(missing_ok=True)
     start = float(next((s.get("start_time") for s in info["streams"] if s["index"] == stream["index"]), 0) or 0)
-    cmd = ["mkvmerge", "--gui-mode", "-o", str(tmp), "--title", TRACK_TITLE,
-           "--language", "0:eng", "--track-name", f"0:{TRACK_TITLE}", "--default-track-flag", "0:no"]
+    cmd = ["mkvmerge", "--gui-mode", "-o", str(tmp), "--title", title,
+           "--language", "0:eng", "--track-name", f"0:{title}", "--default-track-flag", "0:no"]
     if round(start * 1000):
         cmd += ["--sync", f"0:{int(round(start * 1000))}"]
     cmd.append(str(clean_audio))
@@ -664,7 +702,7 @@ def delete_sidecars(job, paths: list[Path]) -> list[str]:
             raise PipelineError(f"{p.name} is not a clean sidecar; not deleting it")
         if p.suffix == ".mka":
             audio = audio_streams(ffprobe(p))
-            if len(audio) != 1 or audio[0]["title"] != TRACK_TITLE:
+            if len(audio) != 1 or not is_clean_title(audio[0]["title"]):
                 raise PipelineError(f"{p.name} does not look like a clean-audio sidecar; not deleting it")
         p.unlink()
         if p.suffix == ".mka":
@@ -731,8 +769,12 @@ def run_clean(job, path: str, opts: Options) -> dict:
             raise PipelineError("could not read duration")
         if opts.output not in OUTPUTS:
             raise PipelineError(f"output must be one of {list(OUTPUTS)}")
+        if opts.variant and not VARIANT_RE.match(opts.variant):
+            raise PipelineError("variant must be 1-20 letters/digits")
+        if opts.variant and opts.output != "sidecar":
+            raise PipelineError("variant is only supported with output=sidecar")
         existing = clean_tracks(info)
-        audio_dest, _ = sidecar_paths(src)
+        audio_dest, _ = sidecar_paths(src, opts.variant)
         if opts.output == "track" and existing and not opts.force and not opts.dry_run:
             raise PipelineError(f"already has a '{TRACK_TITLE}' track; pass force=true to rebuild it")
         if opts.output == "sidecar" and audio_dest.exists() and not opts.force and not opts.dry_run:
@@ -743,7 +785,7 @@ def run_clean(job, path: str, opts: Options) -> dict:
         job.log(f"audio #{stream['type_index']} {stream['codec']} {stream.get('layout') or stream.get('channels')}ch "
                 f"lang={stream['language']} -> method {method}")
 
-        word_list, flac = transcribe(job, src, stream, layout, duration, work, opts.retranscribe)
+        word_list = transcribe(job, src, stream, layout, duration, work, opts.retranscribe)
         hits = find_hits(matcher, word_list)
         job.log(f"whisper: {len(word_list)} words, {len(hits)} matches")
 
@@ -753,7 +795,8 @@ def run_clean(job, path: str, opts: Options) -> dict:
             found = find_subtitles(job, src, info, work)
             if found:
                 cues, subs_source = found
-                rescued, unresolved = subtitle_rescue(job, matcher, cues, hits, flac, work)
+                rescued, unresolved = subtitle_rescue(
+                    job, matcher, cues, hits, lambda: extract_speech(job, src, stream, layout, work), work)
                 hits = sorted(hits + rescued, key=lambda h: h["start"])
                 job.log(f"subtitles ({subs_source}): +{len(rescued)} rescued, {len(unresolved)} unresolved")
                 if src.suffix.lower() == ".mkv" or opts.output == "sidecar":
@@ -786,6 +829,7 @@ def run_clean(job, path: str, opts: Options) -> dict:
             "unresolved_subtitle_cues": unresolved,
             "dry_run": opts.dry_run,
             "output": opts.output,
+            "variant": opts.variant,
             "output_path": str(audio_dest) if opts.output == "sidecar" else str(src),
         }
         job.save_report(report)
@@ -800,7 +844,7 @@ def run_clean(job, path: str, opts: Options) -> dict:
         clean_audio = render(job, src, stream, layout, method, windows, duration, work)
         job.check()
         if opts.output == "sidecar":
-            report["written"] = write_sidecars(job, src, info, stream, clean_audio, clean_srt)
+            report["written"] = write_sidecars(job, src, info, stream, clean_audio, clean_srt, opts.variant)
             report["refresh"] = jellyfin_refresh(job, report["written"])
         else:
             tmp = mux(job, src, info, stream, clean_audio, clean_srt, drop_existing=bool(existing))
@@ -823,12 +867,11 @@ def run_remove(job, path: str) -> dict:
     sidecars and remux out any embedded clean tracks."""
     if Path(path).suffix.lower() in (".mka", ".srt"):
         side = check_sidecar_path(path)
-        stem = side.name[: -len(f".en.{SIDECAR_TAG}{side.suffix}")]
-        pair = [side.with_name(f"{stem}.en.{SIDECAR_TAG}{ext}") for ext in (".mka", ".srt")]
-        deleted = delete_sidecars(job, pair)
+        stem, variant = sidecar_split(side)
+        deleted = delete_sidecars(job, list(sidecar_paths(side.with_name(stem + ".mkv"), variant)))
         return {"deleted": deleted, "refresh": jellyfin_refresh(job, deleted)}
     src = check_path(path)
-    out: dict = {"deleted": delete_sidecars(job, list(sidecar_paths(src)))}
+    out: dict = {"deleted": delete_sidecars(job, all_sidecars(src))}
     if out["deleted"]:
         out["refresh"] = jellyfin_refresh(job, out["deleted"])
     info = ffprobe(src)
@@ -880,10 +923,10 @@ def list_sidecars(orphans_only: bool = False, scan: bool = False, limit: int = 5
             exists = os.path.exists(video)
             if orphans_only and exists:
                 continue
-            out.append({"sidecar": side, "video": video if exists else None, "orphaned": not exists,
+            out.append({"sidecar": side, "video": video if exists else None,
+                        "variant": (sidecar_split(Path(side)) or (None, None))[1], "orphaned": not exists,
                         "subtitles": os.path.exists(side[:-4] + ".srt")})
         return out[:limit]
-    suffix = f".en.{SIDECAR_TAG}.mka"
     out = []
     for root in ALLOWED_ROOTS:
         if not os.path.isdir(root):
@@ -892,16 +935,17 @@ def list_sidecars(orphans_only: bool = False, scan: bool = False, limit: int = 5
             dirnames[:] = [d for d in dirnames if not d.startswith(".")]
             names = set(filenames)
             for name in filenames:
-                if not name.endswith(suffix):
+                split = sidecar_split(Path(name))
+                if not split or not name.endswith(".mka"):
                     continue
-                stem = name[: -len(suffix)]
+                stem, variant = split
                 video = next((stem + ext for ext in (".mkv", ".mp4", ".m4v") if stem + ext in names), None)
                 if orphans_only and video:
                     continue
                 out.append({"sidecar": os.path.join(dirpath, name),
                             "video": os.path.join(dirpath, video) if video else None,
-                            "orphaned": video is None,
-                            "subtitles": f"{stem}.en.{SIDECAR_TAG}.srt" in names})
+                            "variant": variant, "orphaned": video is None,
+                            "subtitles": name[:-4] + ".srt" in names})
                 if len(out) >= limit:
                     return out
     return out
